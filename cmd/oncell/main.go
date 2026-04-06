@@ -28,7 +28,7 @@ func main() {
 		auth.Logout(cfg)
 	case "whoami":
 		auth.WhoAmI(cfg)
-	case "deploy":
+	case "publish", "deploy":
 		deploy.Run(cfg, os.Args[2:])
 	case "cells":
 		if len(os.Args) < 3 {
@@ -99,7 +99,7 @@ Commands:
   login              Authenticate with oncell.ai
   logout             Clear stored credentials
   whoami             Show current developer info
-  deploy             Deploy agent (build + push + register)
+  publish            Publish agent (build + push + register)
   cells list         List all cells
   cells inspect <id> Show cell details
   cells pause <id>   Pause a cell
