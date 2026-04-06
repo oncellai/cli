@@ -8,10 +8,22 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"time"
+	"strings"
 
 	"github.com/oncellai/cli/internal/config"
 )
+
+type deployCredentials struct {
+	Registry   string `json:"registry"`
+	Repository string `json:"repository"`
+	Tag        string `json:"tag"`
+	ImageRef   string `json:"image_ref"`
+	Credentials *struct {
+		AccessKeyID     string `json:"access_key_id"`
+		SecretAccessKey string `json:"secret_access_key"`
+		SessionToken    string `json:"session_token"`
+	} `json:"credentials"`
+}
 
 func Run(cfg *config.Config, args []string) {
 	if !cfg.IsLoggedIn() {
@@ -25,26 +37,28 @@ func Run(cfg *config.Config, args []string) {
 	agentFile := detectAgent()
 	fmt.Printf("  Found: %s\n", agentFile)
 
-	// Step 2: Build container image
-	tag := fmt.Sprintf("oncell-agent:%d", time.Now().Unix())
-	fmt.Printf("  Building image: %s\n", tag)
-	buildImage(tag)
+	// Step 2: Get push credentials from API server
+	fmt.Println("  Getting registry credentials...")
+	creds := getCredentials(cfg)
 
-	// Step 3: Push to registry (ECR)
+	// Step 3: Build container image
+	fmt.Printf("  Building image: %s\n", creds.Tag)
+	buildImage(creds)
+
+	// Step 4: Push to registry
 	fmt.Println("  Pushing image...")
-	imageRef := pushImage(cfg, tag)
+	pushImage(creds)
 
-	// Step 4: Register deploy with API Server
+	// Step 5: Register deploy with API Server
 	fmt.Println("  Registering deploy...")
-	deployID := registerDeploy(cfg, imageRef)
+	deployID := registerDeploy(cfg, creds.ImageRef)
 
 	fmt.Printf("\n✓ Deployed: %s\n", deployID)
-	fmt.Printf("✓ Image: %s\n", imageRef)
+	fmt.Printf("✓ Image: %s\n", creds.ImageRef)
 	fmt.Printf("✓ Endpoint: %s/api/v1/agents/\n", cfg.APIBase)
 }
 
 func detectAgent() string {
-	// Check for agent.py or agent.ts
 	for _, name := range []string{"agent.py", "agent.ts", "src/agent.py", "src/agent.ts"} {
 		if _, err := os.Stat(name); err == nil {
 			return name
@@ -55,13 +69,40 @@ func detectAgent() string {
 	return ""
 }
 
-func buildImage(tag string) {
-	// Generate Dockerfile if not present
-	if _, err := os.Stat("Dockerfile"); os.IsNotExist(err) {
-		generateDockerfile()
+func getCredentials(cfg *config.Config) deployCredentials {
+	req, _ := http.NewRequest("POST", cfg.APIBase+"/deploy/credentials", nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to get credentials: %v\n", err)
+		os.Exit(1)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != 200 {
+		body, _ := io.ReadAll(resp.Body)
+		fmt.Fprintf(os.Stderr, "Failed to get credentials (HTTP %d): %s\n", resp.StatusCode, string(body))
+		os.Exit(1)
 	}
 
-	cmd := exec.Command("docker", "build", "-t", tag, ".")
+	var creds deployCredentials
+	json.NewDecoder(resp.Body).Decode(&creds)
+	return creds
+}
+
+func buildImage(creds deployCredentials) {
+	// Generate Dockerfile using oncell/runtime as base
+	if _, err := os.Stat("Dockerfile"); os.IsNotExist(err) {
+		dockerfile := fmt.Sprintf("FROM %s/oncell/runtime:latest\nCOPY . /app\n", creds.Registry)
+		os.WriteFile("Dockerfile", []byte(dockerfile), 0644)
+		fmt.Println("  Generated Dockerfile")
+	}
+
+	// ECR login to pull base image
+	ecrLogin(creds)
+
+	cmd := exec.Command("docker", "build", "--platform", "linux/amd64", "-t", creds.ImageRef, ".")
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
@@ -70,35 +111,51 @@ func buildImage(tag string) {
 	}
 }
 
-func generateDockerfile() {
-	// Detect language and generate appropriate Dockerfile
-	if _, err := os.Stat("requirements.txt"); err == nil {
-		os.WriteFile("Dockerfile", []byte(`FROM python:3.12-slim
-WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-COPY . .
-CMD ["python", "-m", "oncell.runtime"]
-`), 0644)
-	} else if _, err := os.Stat("package.json"); err == nil {
-		os.WriteFile("Dockerfile", []byte(`FROM node:22-alpine
-WORKDIR /app
-COPY package*.json ./
-RUN npm install
-COPY . .
-CMD ["node", "dist/index.js"]
-`), 0644)
+func ecrLogin(creds deployCredentials) {
+	if creds.Credentials != nil {
+		// Use temporary credentials from API server
+		getPass := exec.Command("aws", "ecr", "get-login-password", "--region", "us-east-1")
+		getPass.Env = append(os.Environ(),
+			"AWS_ACCESS_KEY_ID="+creds.Credentials.AccessKeyID,
+			"AWS_SECRET_ACCESS_KEY="+creds.Credentials.SecretAccessKey,
+			"AWS_SESSION_TOKEN="+creds.Credentials.SessionToken,
+		)
+		password, err := getPass.Output()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ECR login failed: %v\n", err)
+			os.Exit(1)
+		}
+
+		login := exec.Command("docker", "login", "--username", "AWS", "--password-stdin", creds.Registry)
+		login.Stdin = strings.NewReader(string(password))
+		login.Stderr = os.Stderr
+		if err := login.Run(); err != nil {
+			fmt.Fprintf(os.Stderr, "ECR login failed: %v\n", err)
+			os.Exit(1)
+		}
 	} else {
-		fmt.Fprintln(os.Stderr, "Cannot detect language. Add a Dockerfile or requirements.txt/package.json")
-		os.Exit(1)
+		// MVP fallback: use local AWS credentials
+		getPass := exec.Command("aws", "ecr", "get-login-password", "--region", "us-east-1")
+		login := exec.Command("docker", "login", "--username", "AWS", "--password-stdin", creds.Registry)
+
+		pipe, _ := getPass.StdoutPipe()
+		login.Stdin = pipe
+		login.Stderr = os.Stderr
+
+		getPass.Start()
+		login.Run()
+		getPass.Wait()
 	}
-	fmt.Println("  Generated Dockerfile")
 }
 
-func pushImage(cfg *config.Config, tag string) string {
-	// MVP: just return the tag. Real impl pushes to ECR.
-	// TODO: aws ecr get-login-password, docker tag, docker push
-	return tag
+func pushImage(creds deployCredentials) {
+	cmd := exec.Command("docker", "push", creds.ImageRef)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "Image push failed: %v\n", err)
+		os.Exit(1)
+	}
 }
 
 func registerDeploy(cfg *config.Config, imageRef string) string {

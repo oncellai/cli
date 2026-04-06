@@ -51,6 +51,14 @@ func (c *Config) IsLoggedIn() bool {
 	return c.APIKey != ""
 }
 
+func (c *Config) AWSRegion() string {
+	return envOr("AWS_REGION", "us-east-1")
+}
+
+func (c *Config) ECRRegistry() string {
+	return envOr("ONCELL_ECR_REGISTRY", "023360292696.dkr.ecr.us-east-1.amazonaws.com")
+}
+
 func configPath() string {
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".oncell", "config.json")
